@@ -56,6 +56,29 @@ O projeto envolve o planejamento, a modelagem, o desenvolvimento dos sistemas de
 
 IMPORTANTE: a utilização desses recursos deverá orientar as decisões relacionadas à modelagem.
 # 7. Metodologia de Desenvolvimento
+
+O desenvolvimento do robô foi estruturado de forma modular e iterativa, dividindo o projeto em subsistemas independentes (Mecânico, Elétrico/Eletrônico e Controle/Software) antes da integração final. Essa abordagem permitiu validar cada componente isoladamente e mitigar falhas de compatibilidade durante a montagem.
+
+### 7.1. Arquitetura de Hardware e Sistema Elétrico
+
+Para atender aos requisitos de estabilidade e proteção elétrica dentro das restrições de componentes, o circuito foi projetado separando as linhas de potência e de lógica:
+
+* **Distribuição de Energia e Regulação:** A alimentação principal (7,5 V a 8,0 V) alimenta diretamente a etapa de potência da ponte H (**DRV8833**) e a entrada de um regulador linear **L7805CV**, responsável por fornecer 5,0 V estáveis exclusivamente para a placa **ESP-WROOM32**.
+* **Estabilização e Filtragem:** Foi adicionado um capacitor eletrolítico de **100 µF** na saída de 5 V do regulador (próximo ao pino `VIN` do ESP32) para absorver quedas bruscas de tensão causadas pela corrente de partida (*inrush current*) dos motores DC de 6 V, evitando reinicializações por *brownout*.
+* **Topologia de Aterramento:** Adotou-se uma malha de terra comum (*Star Ground*), concentrando as referências negativas da fonte, regulador, capacitor, driver e microcontrolador em um único nó para minimizar ruídos eletromagnéticos.
+* **Acionamento dos Motores:** O pino de habilitação (`EEP`) do DRV8833 foi conectado diretamente à saída regulada de `3V3` do ESP32 para manter o estágio de saída ativo, enquanto os quatro canais de controle (`IN1` a `IN4`) foram mapeados nos pinos `GPIO 25, 26, 27 e 33`.
+
+### 7.2. Desenvolvimento do Firmware (ESP32) e Controle Remoto
+
+O sistema de controle foi desenvolvido em duas frentes integradas via comunicação sem fio **Bluetooth Clássico (SPP)**:
+
+* **Firmware Embarcado (C++ / Arduino Core 3.x):** O código foi estruturado com travamento lógico dos pinos na inicialização (`LOW`) para evitar acionamentos involuntários no *boot*. Para o controle de velocidade e direção, utilizou-se a API `ledcAttach` com uma rampa de aceleração não-bloqueante baseada em `millis()`, suavizando o torque inicial e protegendo a ponte H contra inversões bruscas de sentido.
+* **Aplicativo Mobile (Android / Kotlin + Jetpack Compose):** Desenvolveu-se uma interface dedicada em modo paisagem (*gamepad* tático) que envia caracteres de comando via socket RFCOMM (`F`, `B`, `L`, `R`, `T`, `S` e manobras pré-programadas `D`, `C`, `G`, `U`) em uma thread assíncrona dedicada, garantindo baixa latência e resposta imediata aos comandos do operador.
+
+### 7.3. Modelagem Mecânica e Prototipagem
+
+* **Design 3D e Manufatura Aditiva:** Com base nas dimensões físicas dos componentes eletrônicos, motores DC, suporte para o balão e geometria da clava espinhosa, a estrutura do chassi foi projetada em software CAD e fabricada via impressão 3D, priorizando baixo centro de gravidade e proteção interna da eletrônica.
+* **Validação em Bancada e Migração:** Antes da fixação definitiva no chassi, o circuito foi validado em simulador (Wokwi) e prototipado em protoboard para testes de continuidade e carga, preparando o layout final para soldagem definitiva em placa perfurada a fim de eliminar falhas por mau contato mecânico.
 # 8. testes e resultados
 - motores testados individualmente (x)
 - drive testado individualmente (x)
