@@ -1,271 +1,232 @@
 #include "BluetoothSerial.h"
-#include "esp_system.h"
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error Bluetooth não está habilitado! Verifique a placa selecionada (ESP32 Dev Module).
+#endif
 
 BluetoothSerial SerialBT;
 
-// ---------- PINOS (iguais ao código original) ----------
-const int IN1 = 25;
-const int IN2 = 26;
-const int IN3 = 27;
-const int IN4 = 14;
-const int LED_PLACA = 2;
+// Mapeamento de pinos (idêntico à montagem física)
+const int PINO_IN1 = 25; // Motor Esquerdo - Frente
+const int PINO_IN2 = 26; // Motor Esquerdo - Ré
+const int PINO_IN3 = 27; // Motor Direito - Frente
+const int PINO_IN4 = 33; // Motor Direito - Ré
 
-const int freq = 5000;
-const int res = 8;
+// Configurações de PWM (ESP32 Arduino Core 3.x)
+const int FREQ_PWM = 1000;
+const int RES_PWM = 8; // 0 a 255
 
-// ---------- ESTADO DA CONEXAO ----------
-// Estas flags são ligadas pelo callback do Bluetooth e tratadas no loop()
-volatile bool eventoConectou = false;
-volatile bool eventoDesconectou = false;
-bool conectado = false;
+int velocidadeAtual = 0;
+int velocidadeAlvo = 0;
+char comandoAtual = 'S';
 
-// ---------- MANOBRAS SEM delay() ----------
-enum Manobra { NENHUMA, FLANQUEAR_1, FLANQUEAR_2, GIRAR_90, MEIA_VOLTA };
-Manobra manobraAtual = NENHUMA;
-unsigned long manobraInicio = 0;
+unsigned long ultimoPassoRampa = 0;
+const int INTERVALO_RAMPA_MS = 10;
+const int PASSO_PWM = 15;
 
-// ---------- PWM compativel com core ESP32 2.x e 3.x ----------
-void pwmInicia(int pino, int canal) {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcAttach(pino, freq, res);
-#else
-  ledcSetup(canal, freq, res);
-  ledcAttachPin(pino, canal);
-#endif
-}
-
-void pwmEscreve(int pino, int valor) {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcWrite(pino, valor);
-#else
-  int canal = (pino == IN1) ? 0 : (pino == IN2) ? 1 : (pino == IN3) ? 2 : 3;
-  ledcWrite(canal, valor);
-#endif
-}
-
-// ---------- CALLBACK DO BLUETOOTH ----------
-void aoEventoBluetooth(esp_spp_cb_event_t evento, esp_spp_cb_param_t *param) {
-  if (evento == ESP_SPP_SRV_OPEN_EVT) {
-    eventoConectou = true;
-  } else if (evento == ESP_SPP_CLOSE_EVT) {
-    eventoDesconectou = true;
-  }
-}
-
-void mostrarMotivoReset() {
-  esp_reset_reason_t motivo = esp_reset_reason();
-  Serial.print("Motivo do ultimo reset: ");
-  switch (motivo) {
-    case ESP_RST_POWERON:  Serial.println("ligou na energia (normal)"); break;
-    case ESP_RST_SW:       Serial.println("reset por software"); break;
-    case ESP_RST_PANIC:    Serial.println("ERRO NO CODIGO (panic)"); break;
-    case ESP_RST_BROWNOUT: Serial.println("QUEDA DE TENSAO (brownout) - problema de energia!"); break;
-    case ESP_RST_WDT:
-    case ESP_RST_INT_WDT:
-    case ESP_RST_TASK_WDT: Serial.println("watchdog (programa travou)"); break;
-    default:               Serial.println((int)motivo); break;
-  }
-}
+// Controle de tempo para os presets automáticos (D, C, G, U)
+bool executandoPreset = false;
+unsigned long fimPresetMs = 0;
 
 void setup() {
+  // 1. TRAVA IMEDIATA DOS MOTORES NO BOOT (Evita andar sozinho ao ligar)
+  pinMode(PINO_IN1, OUTPUT);
+  pinMode(PINO_IN2, OUTPUT);
+  pinMode(PINO_IN3, OUTPUT);
+  pinMode(PINO_IN4, OUTPUT);
+  digitalWrite(PINO_IN1, LOW);
+  digitalWrite(PINO_IN2, LOW);
+  digitalWrite(PINO_IN3, LOW);
+  digitalWrite(PINO_IN4, LOW);
+
+  // 2. Configura PWM e garante duty cycle 0
+  ledcAttach(PINO_IN1, FREQ_PWM, RES_PWM);
+  ledcAttach(PINO_IN2, FREQ_PWM, RES_PWM);
+  ledcAttach(PINO_IN3, FREQ_PWM, RES_PWM);
+  ledcAttach(PINO_IN4, FREQ_PWM, RES_PWM);
+  pararMotores();
+
   Serial.begin(115200);
-  delay(300);
-  pinMode(LED_PLACA, OUTPUT);
-  mostrarMotivoReset();
+  delay(300); // Aguarda estabilização da alimentação antes de ligar o rádio BT
 
-  pwmInicia(IN1, 0);
-  pwmInicia(IN2, 1);
-  pwmInicia(IN3, 2);
-  pwmInicia(IN4, 3);
-  parar(false);
-
-  SerialBT.register_callback(aoEventoBluetooth);
+  // 3. Inicia Bluetooth Clássico com nome exato esperado pelo App
   if (!SerialBT.begin("Carrinho_ESP32")) {
-    Serial.println("[ERRO] Falha ao iniciar o Bluetooth!");
-    while (true) delay(1000);
+    Serial.println("ERRO critico ao iniciar Bluetooth!");
+  } else {
+    Serial.println("Bluetooth 'Carrinho_ESP32' pronto! Aguardando comandos do App...");
   }
-
-  Serial.println("=========================================");
-  Serial.println("   SISTEMA PRONTO - AGUARDANDO APP BT    ");
-  Serial.println("   Nome do dispositivo: Carrinho_ESP32   ");
-  Serial.println("=========================================");
 }
 
 void loop() {
-  if (eventoConectou) {
-    eventoConectou = false;
-    conectado = true;
-    Serial.println("\n>>> [STATUS] CELULAR CONECTADO VIA BLUETOOTH! <<<");
-    digitalWrite(LED_PLACA, HIGH);
+  // Verifica se algum preset temporizado (G, U, D, C) terminou o tempo
+  if (executandoPreset && millis() >= fimPresetMs) {
+    executandoPreset = false;
+    comandoAtual = 'S';
+    velocidadeAlvo = 0;
+    velocidadeAtual = 0;
+    pararMotores();
+    Serial.println("Preset concluido -> PARADO");
   }
 
-  if (eventoDesconectou) {
-    eventoDesconectou = false;
-    conectado = false;
-    Serial.println("\n>>> [STATUS] CELULAR DESCONECTADO! <<<");
-    digitalWrite(LED_PLACA, LOW);
-    manobraAtual = NENHUMA;
-    parar(true);
+  // Lê comandos vindos do App (Bluetooth) OU do Cabo USB (Serial)
+  char cmd = 0;
+  if (SerialBT.available() > 0) {
+    cmd = toupper((char)SerialBT.read());
+  } else if (Serial.available() > 0) {
+    cmd = toupper((char)Serial.read());
   }
 
-  atualizarManobra();
-
-  while (SerialBT.available()) {
-    char cmd = SerialBT.read();
-    digitalWrite(LED_PLACA, LOW);
-    executarComando(cmd);
-    if (conectado) digitalWrite(LED_PLACA, HIGH);
+  if (cmd != 0) {
+    processarComando(cmd);
   }
-}
 
-void iniciarManobra(Manobra m) {
-  manobraAtual = m;
-  manobraInicio = millis();
-}
-
-// Controla o tempo das manobras sem travar o programa
-void atualizarManobra() {
-  if (manobraAtual == NENHUMA) return;
-  unsigned long dt = millis() - manobraInicio;
-
-  switch (manobraAtual) {
-    case FLANQUEAR_1:
-      if (dt >= 450) {
-        Serial.println("   Passo 2: Fechando arco atras do oponente...");
-        moverMotores(110, 255);
-        iniciarManobra(FLANQUEAR_2);
-      }
-      break;
-
-    case FLANQUEAR_2:
-      if (dt >= 400) {
-        Serial.println("   Passo 3: Concluido.");
-        manobraAtual = NENHUMA;
-        parar(true);
-      }
-      break;
-
-    case GIRAR_90:
-      if (dt >= 300) {
-        manobraAtual = NENHUMA;
-        parar(true);
-      }
-      break;
-
-    case MEIA_VOLTA:
-      if (dt >= 580) {
-        manobraAtual = NENHUMA;
-        parar(true);
-      }
-      break;
-
-    default:
-      break;
+  // Rampa suave de aceleração
+  if (comandoAtual != 'S' && millis() - ultimoPassoRampa >= INTERVALO_RAMPA_MS) {
+    ultimoPassoRampa = millis();
+    if (velocidadeAtual < velocidadeAlvo) {
+      velocidadeAtual += PASSO_PWM;
+      if (velocidadeAtual > velocidadeAlvo) velocidadeAtual = velocidadeAlvo;
+    }
+    aplicarMovimento(comandoAtual, velocidadeAtual);
   }
 }
 
-void executarComando(char cmd) {
-  if (cmd == '\n' || cmd == '\r') return;
+void processarComando(char cmd) {
+  // Ignora quebras de linha (\r, \n) ou espaços
+  if (cmd == '\n' || cmd == '\r' || cmd == ' ') return;
 
-  // Qualquer comando novo cancela uma manobra em andamento (o 'S' agora funciona sempre)
-  manobraAtual = NENHUMA;
+  // Qualquer novo comando cancela preset em andamento
+  executandoPreset = false;
 
-  Serial.print("[CMD: ");
-  Serial.print(cmd);
-  Serial.print("] -> ");
+  if (cmd != comandoAtual) {
+    velocidadeAtual = 0;
+  }
 
   switch (cmd) {
-    // --- PILOTAGEM MANUAL ---
+    case 'F': // Frente
+      comandoAtual = 'F';
+      velocidadeAlvo = 185;
+      Serial.println("BT -> FRENTE");
+      break;
+
+    case 'T': // Turbo (100%)
+      comandoAtual = 'T';
+      velocidadeAlvo = 255;
+      Serial.println("BT -> TURBO");
+      break;
+
+    case 'B': // Ré
+      comandoAtual = 'B';
+      velocidadeAlvo = 185;
+      Serial.println("BT -> RE");
+      break;
+
+    case 'L': // Girar Esquerda no eixo
+      comandoAtual = 'L';
+      velocidadeAlvo = 170;
+      Serial.println("BT -> ESQUERDA");
+      break;
+
+    case 'R': // Girar Direita no eixo
+      comandoAtual = 'R';
+      velocidadeAlvo = 170;
+      Serial.println("BT -> DIREITA");
+      break;
+
+    case 'G': // Preset: Girar 90 graus (ajuste o tempo em ms conforme o piso)
+      comandoAtual = 'R';
+      velocidadeAtual = 180;
+      velocidadeAlvo = 180;
+      executandoPreset = true;
+      fimPresetMs = millis() + 280;
+      Serial.println("BT -> PRESET GIRAR 90");
+      break;
+
+    case 'U': // Preset: Meia-volta 180 graus
+      comandoAtual = 'R';
+      velocidadeAtual = 190;
+      velocidadeAlvo = 190;
+      executandoPreset = true;
+      fimPresetMs = millis() + 550;
+      Serial.println("BT -> PRESET MEIA-VOLTA 180");
+      break;
+
+    case 'D': // Preset: Flanquear (curva aberta rápida)
+      comandoAtual = 'D';
+      velocidadeAtual = 210;
+      velocidadeAlvo = 210;
+      executandoPreset = true;
+      fimPresetMs = millis() + 650;
+      Serial.println("BT -> PRESET FLANQUEAR");
+      break;
+
+    case 'C': // Preset: Círculo pequeno contínuo
+      comandoAtual = 'C';
+      velocidadeAlvo = 190;
+      Serial.println("BT -> PRESET CIRCULO");
+      break;
+
+    case 'S': // Parar
+    default:
+      comandoAtual = 'S';
+      velocidadeAlvo = 0;
+      velocidadeAtual = 0;
+      pararMotores();
+      Serial.println("BT -> PARAR");
+      break;
+  }
+}
+
+void aplicarMovimento(char dir, int pwm) {
+  switch (dir) {
     case 'F':
-      Serial.println("FRENTE (Precisao)");
-      moverMotores(210, 210);
+    case 'T':
+      ledcWrite(PINO_IN1, pwm);
+      ledcWrite(PINO_IN2, 0);
+      ledcWrite(PINO_IN3, pwm);
+      ledcWrite(PINO_IN4, 0);
       break;
 
     case 'B':
-      Serial.println("RE (Recuar)");
-      moverMotores(-210, -210);
+      ledcWrite(PINO_IN1, 0);
+      ledcWrite(PINO_IN2, pwm);
+      ledcWrite(PINO_IN3, 0);
+      ledcWrite(PINO_IN4, pwm);
       break;
 
     case 'L':
-      Serial.println("GIRAR ESQUERDA (No eixo)");
-      moverMotores(-190, 190);
+      ledcWrite(PINO_IN1, 0);
+      ledcWrite(PINO_IN2, pwm);
+      ledcWrite(PINO_IN3, pwm);
+      ledcWrite(PINO_IN4, 0);
       break;
 
     case 'R':
-      Serial.println("GIRAR DIREITA (No eixo)");
-      moverMotores(190, -190);
+      ledcWrite(PINO_IN1, pwm);
+      ledcWrite(PINO_IN2, 0);
+      ledcWrite(PINO_IN3, 0);
+      ledcWrite(PINO_IN4, pwm);
       break;
 
-    case 'S':
-      Serial.println("PARAR (Freio Eletromagnetico)");
-      parar(true);
+    case 'D': // Curva aberta para flanquear (motor esquerdo 100%, direito 45%)
+      ledcWrite(PINO_IN1, pwm);
+      ledcWrite(PINO_IN2, 0);
+      ledcWrite(PINO_IN3, pwm / 2);
+      ledcWrite(PINO_IN4, 0);
       break;
 
-    // --- MANOBRAS DE COMBATE ---
-    case 'T':
-      Serial.println("TURBO / INVESTIDA (100% Potencia!)");
-      moverMotores(255, 255);
-      break;
-
-    case 'D':
-      Serial.println("MANOBRA: FLANQUEAR (Pegar Costas)");
-      Serial.println("   Passo 1: Abrindo arco pela direita...");
-      moverMotores(255, 110);
-      iniciarManobra(FLANQUEAR_1);
-      break;
-
-    case 'G':
-      Serial.println("MANOBRA: GIRAR 90 GRAUS");
-      moverMotores(230, -230);
-      iniciarManobra(GIRAR_90);
-      break;
-
-    case 'U':
-      Serial.println("MANOBRA: MEIA-VOLTA 180 GRAUS");
-      moverMotores(240, -240);
-      iniciarManobra(MEIA_VOLTA);
-      break;
-
-    case 'C':
-      Serial.println("MANOBRA: ANDAR EM CIRCULO PEQUENO");
-      moverMotores(255, 85);
-      break;
-
-    default:
-      Serial.println("COMANDO DESCONHECIDO");
+    case 'C': // Círculo fechado (motor esquerdo forte, direito fraco)
+      ledcWrite(PINO_IN1, pwm);
+      ledcWrite(PINO_IN2, 0);
+      ledcWrite(PINO_IN3, pwm / 3);
+      ledcWrite(PINO_IN4, 0);
       break;
   }
 }
 
-void moverMotores(int velEsq, int velDir) {
-  Serial.print("   PWM Aplicado -> Motor Esq: ");
-  Serial.print(velEsq);
-  Serial.print(" | Motor Dir: ");
-  Serial.println(velDir);
-
-  if (velEsq >= 0) {
-    pwmEscreve(IN1, velEsq);
-    pwmEscreve(IN2, 0);
-  } else {
-    pwmEscreve(IN1, 0);
-    pwmEscreve(IN2, -velEsq);
-  }
-
-  if (velDir >= 0) {
-    pwmEscreve(IN3, velDir);
-    pwmEscreve(IN4, 0);
-  } else {
-    pwmEscreve(IN3, 0);
-    pwmEscreve(IN4, -velDir);
-  }
-}
-
-void parar(bool imprimirLog) {
-  if (imprimirLog) {
-    Serial.println("   PWM Aplicado -> FREIO TRAVADO (IN1..IN4 = 255)");
-  }
-  pwmEscreve(IN1, 255);
-  pwmEscreve(IN2, 255);
-  pwmEscreve(IN3, 255);
-  pwmEscreve(IN4, 255);
+void pararMotores() {
+  ledcWrite(PINO_IN1, 0);
+  ledcWrite(PINO_IN2, 0);
+  ledcWrite(PINO_IN3, 0);
+  ledcWrite(PINO_IN4, 0);
 }
